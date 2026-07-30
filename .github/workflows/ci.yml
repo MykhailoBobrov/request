@@ -1,0 +1,152 @@
+name: CI
+
+on:
+  push:
+    branches: ["main", "dev", "release/*"]
+  pull_request:
+    branches: ["main"]
+
+env:
+  ZIG_VERSION: "0.16.0"
+
+jobs:
+  # ──────────────────────────────────────────────────────────────
+  # Job 1: Unit + Integration Tests (Debug)
+  # ──────────────────────────────────────────────────────────────
+  test:
+    name: Tests (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-${{ runner.os }}-
+
+      - name: Run unit tests (mock)
+        run: zig build mock --summary all
+
+      - name: Run integration tests (Zig + C ABI)
+        run: zig build integration --summary all
+
+  # ──────────────────────────────────────────────────────────────
+  # Job 2: ReleaseFast Build + Benchmark
+  # ──────────────────────────────────────────────────────────────
+  bench:
+    name: Benchmark (ReleaseFast) — Linux
+    runs-on: ubuntu-latest
+    needs: test   # запускаем только после успешных тестов
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Cache Zig build artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            .zig-cache
+            ~/.cache/zig
+          key: zig-${{ env.ZIG_VERSION }}-bench-${{ hashFiles('build.zig', 'build.zig.zon') }}
+          restore-keys: |
+            zig-${{ env.ZIG_VERSION }}-bench-
+
+      - name: Build ReleaseFast static library
+        run: zig build -Doptimize=ReleaseFast
+
+      - name: Run benchmarks
+        run: zig build bench --summary all 2>&1 | tee bench-results.txt
+
+      - name: Upload benchmark results
+        uses: actions/upload-artifact@v4
+        with:
+          name: bench-results-${{ github.sha }}
+          path: bench-results.txt
+          retention-days: 30
+
+  # ──────────────────────────────────────────────────────────────
+  # Job 3: Release Build + Install (проверка артефактов)
+  # ──────────────────────────────────────────────────────────────
+  release:
+    name: Release Build
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Build & install release artifacts
+        run: zig build release --summary all
+
+      - name: Verify installed artifacts
+        run: |
+          echo "── Installed files ──"
+          find zig-out/ -type f | sort
+          echo ""
+          echo "── Check header exists ──"
+          test -f zig-out/include/block/state/api.h && echo "OK: api.h present"
+          echo ""
+          echo "── Check static lib exists ──"
+          find zig-out/lib -name "*.a" | grep -q . && echo "OK: static lib present"
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: block_state-release-${{ github.sha }}
+          path: zig-out/
+          retention-days: 90
+
+  # ──────────────────────────────────────────────────────────────
+  # Job 4: Docs generation
+  # ──────────────────────────────────────────────────────────────
+  docs:
+    name: Generate Docs
+    runs-on: ubuntu-latest
+    needs: test
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Zig ${{ env.ZIG_VERSION }}
+        uses: mlugg/setup-zig@v2
+        with:
+          version: ${{ env.ZIG_VERSION }}
+
+      - name: Generate Zig autodoc
+        run: zig build docs --summary all
+
+      - name: Upload docs
+        uses: actions/upload-artifact@v4
+        with:
+          name: docs-${{ github.sha }}
+          path: zig-out/docs/
+          retention-days: 30
